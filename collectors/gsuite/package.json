@@ -1,6 +1,6 @@
 {
   "name": "gsuite-collector",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "description": "Alert Logic AWS based Gsuite Log Collector",
   "repository": {},
   "private": true,
@@ -26,13 +26,13 @@
   },
   "dependencies": {
     "@alertlogic/al-collector-js": "3.0.32",
-    "@alertlogic/paws-collector": "2.3.8",
+    "@alertlogic/paws-collector": "2.3.9",
     "debug": "^4.4.3",
     "googleapis": "^160.0.0",
     "moment": "2.31.0"
   },
   "overrides": {
-   "minimatch": "^10.2.6",
+    "minimatch": "^10.2.6",
     "jshint": {
       "lodash": "^4.17.24",
       "minimatch": "^3.1.4"
