@@ -571,6 +571,12 @@ describe('Unit Tests', function() {
             if (TestCollector.prototype.pawsGetLogs && TestCollector.prototype.pawsGetLogs.restore) {
                 TestCollector.prototype.pawsGetLogs.restore();
             }
+            if (TestCollector.prototype.updateStateDBEntry && TestCollector.prototype.updateStateDBEntry.restore) {
+                TestCollector.prototype.updateStateDBEntry.restore();
+            }
+            if (TestCollector.prototype.batchLogProcess && TestCollector.prototype.batchLogProcess.restore) {
+                TestCollector.prototype.batchLogProcess.restore();
+            }
         });
         
         it('poll request success, single state', async function() {
@@ -619,6 +625,7 @@ describe('Unit Tests', function() {
         });
 
         it('does not enqueue new SQS state when remaining time is low', async function() {
+            mockCloudWatch();
             const getRemainingTimeInMillis = sinon.spy(() => 1000);
             const updateStateStub = sinon.stub(TestCollector.prototype, 'updateStateDBEntry').callsFake(() => Promise.resolve({ data: null }));
             const getLogsStub = sinon.stub(TestCollector.prototype, 'pawsGetLogs').callsFake(() => Promise.reject(new Error('third party API failed')));
@@ -650,6 +657,7 @@ describe('Unit Tests', function() {
                 storeCollectionStateStub.restore();
                 getLogsStub.restore();
                 updateStateStub.restore();
+                pawsStub.restore(CloudWatch, 'putMetricData');
             }
         });
 
