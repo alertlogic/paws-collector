@@ -1,6 +1,6 @@
 {
   "name": "salesforce-collector",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Alert Logic AWS based Salesforce Log Collector",
   "repository": {},
   "private": true,
@@ -24,8 +24,8 @@
     "sinon": "^22.1.0"
   },
   "dependencies": {
-    "@alertlogic/al-collector-js": "3.0.32",
-    "@alertlogic/paws-collector": "2.3.8",
+    "@alertlogic/al-collector-js": "3.0.35",
+    "@alertlogic/paws-collector": "2.3.9",
     "debug": "^4.4.3",
     "jsforce": "^3.7.0",
     "jsonwebtoken": "^9.0.3",
