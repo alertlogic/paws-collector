@@ -335,10 +335,10 @@ class PawsCollector extends AlAwsCollectorV2 {
     async sendCollectorStatus(stream, collectorStatus) {
         try {
             await super.sendCollectorStatus(stream, collectorStatus);
-            return await this.reportCollectorStatus(collectorStatus.status)
+            return await this.reportCollectorStatus(collectorStatus.status);
         } catch (error) {
             AlLogger.debug(`PAWS000302 Error sending collector status: ${this.stringifyError(error)}`);
-            throw error;
+            return null;
         }
     }
 
