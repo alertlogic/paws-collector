@@ -140,6 +140,12 @@
             "Default": "true",
             "AllowedValues":["true"]
         },
+        "PawsUseAzcollectConfig": {
+            "Description": "When yes get/store collector config (pawsConfig) via azcollect",
+            "Type": "String",
+            "Default": "yes",
+            "AllowedValues": ["yes", "no"]
+        },
         "ExistingDDBTableName" :{
             "Description": "The table name the collector will use for state deduplication. This should be common for all collectors",
             "Type": "String"
@@ -401,6 +407,9 @@
                   },
                   "ssm_direct": {
                     "Ref": "SsmDirect"
+                },
+                "paws_use_azcollect_config": {
+                    "Ref": "PawsUseAzcollectConfig"
                 },
                 "dl_s3_bucket_name": {
                     "Ref": "ExistingDLS3BucketName"

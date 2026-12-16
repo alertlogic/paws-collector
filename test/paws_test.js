@@ -324,42 +324,48 @@ describe('Unit Tests', function() {
         pawsStub.restore(SQS, 'sendMessage');
         sqsSendMessageBatchStub.restore();
         pawsStub.restore(CloudWatch, 'putMetricData');
+        // Register paths may set collector_id to 'none' when azcollect returns no id.
+        process.env.collector_id = 'collector-id';
     });
 
     describe('Credential file caching tests', function() {
         const TMP_CREDS_PATH = '/tmp/paws_creds';
-        it('Gets a creds and set into file', function(done) {
-            TestCollector.load().then(function(creds) {
-                const testCred = Buffer.from(creds.pawsCreds.secret).toString('base64');
-                assert.equal(fs.existsSync(TMP_CREDS_PATH), true);
-                assert.equal(fs.readFileSync(TMP_CREDS_PATH, 'base64'), testCred);
-                done();
-            });
+
+        afterEach(function() {
+            delete process.env.ssm_direct;
+            if (fs.existsSync(TMP_CREDS_PATH)) {
+                fs.unlinkSync(TMP_CREDS_PATH);
+            }
         });
 
-        it('Caches the file correctly if ssm-direct true', function(done){
-            TestCollector.load().then(function(creds) {   
-                process.env.ssm_direct = 'true';
-                assert.equal(fs.existsSync(TMP_CREDS_PATH), true);
-                assert.equal(fs.readFileSync(TMP_CREDS_PATH, 'utf-8'), creds.pawsCreds.secret);
-                process.env.ssm_direct = 'false';
-                done();
-            });
+        it('Gets a creds and set into file', async function() {
+            delete process.env.ssm_direct;
+            const creds = await TestCollector.load();
+            const testCred = Buffer.from(creds.pawsCreds.secret).toString('base64');
+            assert.equal(fs.existsSync(TMP_CREDS_PATH), true);
+            assert.equal(fs.readFileSync(TMP_CREDS_PATH, 'base64'), testCred);
         });
-        it('Gets a cached file correctly and ssm getParameter not called if file exist ', function(done){
+
+        it('Caches the file correctly if ssm-direct true', async function() {
+            process.env.ssm_direct = 'true';
+            const creds = await TestCollector.load();
+            assert.equal(fs.existsSync(TMP_CREDS_PATH), true);
+            assert.equal(fs.readFileSync(TMP_CREDS_PATH, 'utf-8'), creds.pawsCreds.secret);
+        });
+
+        it('Gets a cached file correctly and ssm getParameter not called if file exist ', async function() {
+            delete process.env.ssm_direct;
             fs.writeFileSync(TMP_CREDS_PATH, 'alwaysdrinkyourovaltine', 'base64');
-            TestCollector.load().then(function(creds) {
-                assert.notEqual(fs.readFileSync(TMP_CREDS_PATH, 'base64').length, 0);
-                done();
-            });
+            await TestCollector.load();
+            assert.notEqual(fs.readFileSync(TMP_CREDS_PATH, 'base64').length, 0);
         });
-        it('Caches the file correctly', function(done){
-            TestCollector.load().then(function(creds) {
-                const testCred = Buffer.from(creds.pawsCreds.secret).toString('base64');
-                assert.equal(fs.existsSync(TMP_CREDS_PATH), true);
-                assert.equal(fs.readFileSync(TMP_CREDS_PATH, 'base64'), testCred);
-                done();
-            });
+
+        it('Caches the file correctly', async function() {
+            delete process.env.ssm_direct;
+            const creds = await TestCollector.load();
+            const testCred = Buffer.from(creds.pawsCreds.secret).toString('base64');
+            assert.equal(fs.existsSync(TMP_CREDS_PATH), true);
+            assert.equal(fs.readFileSync(TMP_CREDS_PATH, 'base64'), testCred);
         });
     });
     describe('Send DD metric Tests', function() {
@@ -567,16 +573,16 @@ describe('Unit Tests', function() {
             restoreDDB();
             if( CloudWatch.prototype.putMetricData && CloudWatch.prototype.putMetricData.restore) {
                 pawsStub.restore(CloudWatch, 'putMetricData');}
-            // Restore various stubs that might be created in tests
-            if (TestCollector.prototype.pawsGetLogs && TestCollector.prototype.pawsGetLogs.restore) {
-                TestCollector.prototype.pawsGetLogs.restore();
-            }
-            if (TestCollector.prototype.updateStateDBEntry && TestCollector.prototype.updateStateDBEntry.restore) {
-                TestCollector.prototype.updateStateDBEntry.restore();
-            }
-            if (TestCollector.prototype.batchLogProcess && TestCollector.prototype.batchLogProcess.restore) {
-                TestCollector.prototype.batchLogProcess.restore();
-            }
+            [
+                TestCollector.prototype.pawsGetLogs,
+                TestCollector.prototype.updateStateDBEntry,
+                TestCollector.prototype.batchLogProcess,
+                TestCollector.prototype.checkStateSqsMessage
+            ].forEach(fn => {
+                if (fn && typeof fn.restore === 'function') {
+                    fn.restore();
+                }
+            });
         });
         
         it('poll request success, single state', async function() {
@@ -657,7 +663,6 @@ describe('Unit Tests', function() {
                 storeCollectionStateStub.restore();
                 getLogsStub.restore();
                 updateStateStub.restore();
-                pawsStub.restore(CloudWatch, 'putMetricData');
             }
         });
 
@@ -1460,7 +1465,7 @@ describe('Unit Tests', function() {
         });
     });
     describe('Init Collection Tests', function() {
-        it('Init Collection State success', function() {
+        it('Init Collection State success', async function() {
             let ctx = {
                 invokedFunctionArn: pawsMock.FUNCTION_ARN,
                 fail: function(error) {
@@ -1471,14 +1476,15 @@ describe('Unit Tests', function() {
             };
             const testEvent = { "event": "create" };
             const callbackStub = sinon.spy(TestCollector.prototype, "pawsInitCollectionState");
-            PawsCollector.load().then(async (creds) => {
+            try {
+                const creds = await PawsCollector.load();
                 var collector = new TestCollector(ctx, creds);
-                const { newState, newTimeout } = await collector.pawsInitCollectionState(testEvent);
+                const result = await collector.pawsInitCollectionState(testEvent);
                 assert.ok(callbackStub.called);
-                assert.deepEqual(newState, { state: 'initial-state' });
-                assert.equal(newTimeout, 900);
+                assert.deepEqual(result, { state: 'initial-state', nextInvocationTimeout: 900 });
+            } finally {
                 callbackStub.restore();
-            });
+            }
         });
         it('Init Collection State throw', function() {
             let ctx = {
@@ -1976,6 +1982,684 @@ describe('Unit Tests', function() {
                     throw err;
                 }
             });
+        });
+    });
+
+    describe('Azcollect state config tests', function() {
+        const mockAzcollectConfig = {
+            pawsCreds: { clientId: 'client-id' },
+            pawsAimsCreds: { aimsAccessKey: 'key' },
+            pawsConfig: {
+                since: '2025-06-09T10:20:09.097Z',
+                until: '2025-06-09T11:20:09.097Z'
+            }
+        };
+
+        beforeEach(function() {
+            process.env.collector_id = 'collector-id';
+        });
+
+        afterEach(function() {
+            delete process.env.paws_use_azcollect_config;
+            process.env.collector_id = 'collector-id';
+            [
+                m_al_aws.AlAwsCollectorV2.prototype.getCollectorConfig,
+                m_al_aws.AlAwsCollectorV2.prototype.updateCollectorConfig,
+                m_al_aws.AlAwsCollectorV2.prototype.register,
+                TestCollector.prototype.pawsInitCollectionState,
+                TestCollector.prototype._storeCollectionState,
+                TestCollector.prototype.updateStateDBEntry,
+                TestCollector.prototype.pawsGetLogs,
+                TestCollector.prototype.checkStateSqsMessage,
+                TestCollector.prototype.reportCollectionDelay
+            ].forEach(fn => {
+                if (fn && typeof fn.restore === 'function') {
+                    fn.restore();
+                }
+            });
+        });
+
+        it('useAzcollectConfig is true only for yes (case and whitespace insensitive)', async function() {
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            ['yes', 'YES', ' Yes '].forEach((value) => {
+                process.env.paws_use_azcollect_config = value;
+                assert.equal(collector.useAzcollectConfig, true, `expected true for "${value}"`);
+            });
+        });
+
+        it('useAzcollectConfig is false when unset, empty, no, true, 1, or invalid', async function() {
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            delete process.env.paws_use_azcollect_config;
+            assert.equal(collector.useAzcollectConfig, false);
+
+            ['', ' ', 'no', 'NO', 'false', 'true', 'TRUE', '1', '0', 'maybe'].forEach((value) => {
+                process.env.paws_use_azcollect_config = value;
+                assert.equal(collector.useAzcollectConfig, false, `expected false for "${value}"`);
+            });
+        });
+
+        it('_getStateFromAzcollect maps pawsConfig and SQS retry_count', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve(mockAzcollectConfig));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            const state = await collector._getStateFromAzcollect({
+                body: JSON.stringify({ retry_count: 4 })
+            });
+            assert.deepStrictEqual(state, {
+                priv_collector_state: mockAzcollectConfig.pawsConfig,
+                retry_count: 4
+            });
+        });
+
+        it('_getStateFromAzcollect returns empty priv when pawsConfig missing', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve({}));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            const state = await collector._getStateFromAzcollect({
+                body: JSON.stringify({ retry_count: 0 })
+            });
+            assert.deepStrictEqual(state, {
+                priv_collector_state: {},
+                retry_count: 0
+            });
+        });
+
+        it('_getStateFromAzcollect selects stream entry from pawsConfig array', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            const streamA = { stream: 'A', since: '1', until: '2' };
+            const streamB = { stream: 'B', since: '3', until: '4' };
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve({ pawsConfig: [streamA, streamB] }));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            const state = await collector._getStateFromAzcollect({
+                body: JSON.stringify({ retry_count: 1, stream: 'B' })
+            });
+            assert.deepStrictEqual(state.priv_collector_state, streamB);
+            assert.equal(state.retry_count, 1);
+        });
+
+        it('_storeStateInAzcollect puts full pawsConfig and enqueues slim SQS trigger', async function() {
+            const newPrivState = {
+                since: '2025-06-09T12:00:00.000Z',
+                until: '2025-06-09T13:00:00.000Z'
+            };
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve(mockAzcollectConfig));
+            const updateStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'updateCollectorConfig')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            pawsStub.restore(SQS, 'sendMessage');
+            const sendMessageStub = pawsStub.mock(SQS, 'sendMessage', function(params) {
+                return Promise.resolve({});
+            });
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            const result = await collector._storeStateInAzcollect(
+                { retry_count: 2 },
+                newPrivState,
+                60
+            );
+            assert.deepStrictEqual(result, { ok: true });
+            sinon.assert.calledOnce(updateStub);
+            sinon.assert.calledWith(
+                updateStub,
+                {},
+                sinon.match({
+                    pawsCreds: mockAzcollectConfig.pawsCreds,
+                    pawsAimsCreds: mockAzcollectConfig.pawsAimsCreds,
+                    pawsConfig: newPrivState
+                })
+            );
+            sinon.assert.calledOnce(sendMessageStub);
+            const sqsParams = sendMessageStub.firstCall.args[0];
+            assert.equal(sqsParams.DelaySeconds, 60);
+            const sqsBody = JSON.parse(sqsParams.MessageBody);
+            assert.deepStrictEqual(sqsBody, { retry_count: 2 });
+            assert.equal(sqsBody.since, undefined);
+            assert.equal(sqsBody.until, undefined);
+            assert.equal(sqsBody.priv_collector_state, undefined);
+        });
+
+        it('_storeStateInAzcollect writes pawsConfig when getCollectorConfig fails', async function() {
+            const newPrivState = {
+                since: '2025-06-09T12:00:00.000Z',
+                until: '2025-06-09T13:00:00.000Z'
+            };
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.reject(Object.assign(new Error('Request failed with status code 500'), { status: 500 })));
+            const updateStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'updateCollectorConfig')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            pawsStub.restore(SQS, 'sendMessage');
+            const sendMessageStub = pawsStub.mock(SQS, 'sendMessage', function() {
+                return Promise.resolve({});
+            });
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            const result = await collector._storeStateInAzcollect(
+                { retry_count: 0 },
+                newPrivState,
+                30
+            );
+            assert.deepStrictEqual(result, { ok: true });
+            sinon.assert.calledOnce(updateStub);
+            sinon.assert.calledWith(
+                updateStub,
+                {},
+                sinon.match({ pawsConfig: newPrivState })
+            );
+            sinon.assert.calledOnce(sendMessageStub);
+        });
+
+        it('_storeStateInAzcollect fans out slim tickets for array state and keeps since/until in azcollect', async function() {
+            const states = [
+                { stream: 'A', since: '2025-01-01T00:00:00.000Z', until: '2025-01-01T01:00:00.000Z' },
+                { stream: 'B', since: '2025-01-01T00:00:00.000Z', until: '2025-01-01T01:00:00.000Z' }
+            ];
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve({ pawsConfig: {} }));
+            const updateStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'updateCollectorConfig')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            await collector._storeStateInAzcollect({ retry_count: 0 }, states, 10);
+
+            sinon.assert.calledWith(updateStub, {}, sinon.match({ pawsConfig: states }));
+            sinon.assert.calledOnce(sqsSendMessageBatchStub);
+            const entries = sqsSendMessageBatchStub.firstCall.args[0].Entries;
+            assert.equal(entries.length, 2);
+            entries.forEach((entry, index) => {
+                const body = JSON.parse(entry.MessageBody);
+                assert.equal(body.retry_count, 0);
+                assert.equal(body.stream, states[index].stream);
+                assert.equal(body.state_index, index);
+                assert.equal(body.since, undefined);
+                assert.equal(body.until, undefined);
+            });
+        });
+
+        it('_storeStateInAzcollect merges single stream update into existing pawsConfig array', async function() {
+            const existing = [
+                { stream: 'A', since: 'old-a', until: 'old-a-u' },
+                { stream: 'B', since: 'old-b', until: 'old-b-u' }
+            ];
+            const nextA = { stream: 'A', since: 'new-a', until: 'new-a-u' };
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve({ pawsConfig: existing }));
+            const updateStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'updateCollectorConfig')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            pawsStub.restore(SQS, 'sendMessage');
+            const sendMessageStub = pawsStub.mock(SQS, 'sendMessage', function() {
+                return Promise.resolve({});
+            });
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            await collector._storeStateInAzcollect({ retry_count: 1 }, nextA, 5);
+
+            sinon.assert.calledWith(
+                updateStub,
+                {},
+                sinon.match({
+                    pawsConfig: [nextA, existing[1]]
+                })
+            );
+            const ticket = JSON.parse(sendMessageStub.firstCall.args[0].MessageBody);
+            assert.deepStrictEqual(ticket, { retry_count: 1, stream: 'A' });
+        });
+
+        it('_storeCollectionState routes to azcollect when flag enabled', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+            const storeAzcollectStub = sinon.stub(collector, '_storeStateInAzcollect')
+                .callsFake(() => Promise.resolve({ ok: true }));
+            const storeSingleStub = sinon.stub(collector, '_storeCollectionStateSingle')
+                .callsFake(() => Promise.resolve({}));
+
+            await collector._storeCollectionState({}, { state: 'new-state' }, 0);
+
+            sinon.assert.calledOnce(storeAzcollectStub);
+            sinon.assert.calledWith(storeAzcollectStub, {}, { state: 'new-state' }, 0);
+            sinon.assert.notCalled(storeSingleStub);
+            storeAzcollectStub.restore();
+            storeSingleStub.restore();
+        });
+
+        it('_storeCollectionState uses SQS path when flag disabled', async function() {
+            delete process.env.paws_use_azcollect_config;
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+            const storeAzcollectStub = sinon.stub(collector, '_storeStateInAzcollect')
+                .callsFake(() => Promise.resolve({ ok: true }));
+            const storeSingleStub = sinon.stub(collector, '_storeCollectionStateSingle')
+                .callsFake(() => Promise.resolve({}));
+
+            await collector._storeCollectionState({}, { state: 'new-state' }, 0);
+
+            sinon.assert.notCalled(storeAzcollectStub);
+            sinon.assert.calledOnce(storeSingleStub);
+            storeAzcollectStub.restore();
+            storeSingleStub.restore();
+        });
+
+        it('handlePollRequest loads priv from azcollect and retry_count from SQS', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            process.env.collector_id = 'collector-id';
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve(mockAzcollectConfig));
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'updateCollectorConfig')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            const nextPrivState = {
+                since: '2025-06-09T12:00:00.000Z',
+                until: '2025-06-09T13:00:00.000Z'
+            };
+            const getLogsStub = sinon.stub(TestCollector.prototype, 'pawsGetLogs').callsFake((state) => {
+                assert.deepStrictEqual(state, mockAzcollectConfig.pawsConfig);
+                return Promise.resolve([[], nextPrivState, 0]);
+            });
+            const updateStateStub = sinon.stub(TestCollector.prototype, 'updateStateDBEntry')
+                .callsFake(() => Promise.resolve({ data: null }));
+            const checkStateStub = sinon.stub(TestCollector.prototype, 'checkStateSqsMessage')
+                .callsFake(() => Promise.resolve());
+            const reportDelayStub = sinon.stub(TestCollector.prototype, 'reportCollectionDelay')
+                .callsFake(() => Promise.resolve());
+
+            pawsStub.restore(SQS, 'sendMessage');
+            const sendMessageStub = pawsStub.mock(SQS, 'sendMessage', function(params) {
+                return Promise.resolve({});
+            });
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function(error) {
+                    assert.fail(error);
+                },
+                succeed: function() {},
+                getRemainingTimeInMillis: () => 20000
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            const stateMsg = pawsMock.createMockSQSRecord({
+                body: JSON.stringify({ retry_count: 3 })
+            });
+
+            await collector.handlePollRequest(stateMsg);
+
+            sinon.assert.calledOnce(getLogsStub);
+            sinon.assert.calledOnce(sendMessageStub);
+            const sqsBody = JSON.parse(sendMessageStub.firstCall.args[0].MessageBody);
+            assert.deepStrictEqual(sqsBody, { retry_count: 0 });
+            assert.equal(sqsBody.since, undefined);
+            assert.equal(sqsBody.until, undefined);
+
+            const updateCall = m_al_aws.AlAwsCollectorV2.prototype.updateCollectorConfig;
+            sinon.assert.calledWith(
+                updateCall,
+                {},
+                sinon.match({ pawsConfig: nextPrivState })
+            );
+
+            getLogsStub.restore();
+            updateStateStub.restore();
+            checkStateStub.restore();
+            reportDelayStub.restore();
+        });
+
+        it('register with flag uses existing azcollect pawsConfig as initial state', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            const registerStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'register')
+                .callsFake(async function() {
+                    this._collectorId = 'new-collector-id';
+                    process.env.collector_id = 'new-collector-id';
+                    return 'new-collector-id';
+                });
+            const getConfigStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve(mockAzcollectConfig));
+            const initStub = sinon.stub(TestCollector.prototype, 'pawsInitCollectionState')
+                .callsFake(() => Promise.resolve({ state: { since: 'local' }, nextInvocationTimeout: 1 }));
+            const storeStub = sinon.stub(TestCollector.prototype, '_storeCollectionState')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            await collector.register(pawsMock.REGISTRATION_TEST_EVENT);
+
+            sinon.assert.calledOnce(registerStub);
+            sinon.assert.calledOnce(getConfigStub);
+            sinon.assert.notCalled(initStub);
+            sinon.assert.calledWith(
+                storeStub,
+                {},
+                mockAzcollectConfig.pawsConfig,
+                collector.pollInterval
+            );
+
+            registerStub.restore();
+            initStub.restore();
+            storeStub.restore();
+        });
+
+        it('register with flag falls back to pawsInitCollectionState when pawsConfig empty', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            const registerStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'register')
+                .callsFake(async function() {
+                    this._collectorId = 'new-collector-id';
+                    process.env.collector_id = 'new-collector-id';
+                    return 'new-collector-id';
+                });
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve({ pawsConfig: {} }));
+            const initState = { since: 'local-init', until: 'local-until' };
+            const initStub = sinon.stub(TestCollector.prototype, 'pawsInitCollectionState')
+                .callsFake(() => Promise.resolve({ state: initState, nextInvocationTimeout: 7 }));
+            const storeStub = sinon.stub(TestCollector.prototype, '_storeCollectionState')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            await collector.register(pawsMock.REGISTRATION_TEST_EVENT);
+
+            sinon.assert.calledOnce(registerStub);
+            sinon.assert.calledOnce(initStub);
+            sinon.assert.calledWith(storeStub, {}, initState, 7);
+            assert.ok(registerStub.calledBefore(initStub));
+            assert.ok(initStub.calledBefore(storeStub));
+
+            registerStub.restore();
+            initStub.restore();
+            storeStub.restore();
+        });
+
+        it('register completes when getCollectorConfig fails after azcollect register', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            const registerStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'register')
+                .callsFake(async function() {
+                    this._collectorId = 'new-collector-id';
+                    process.env.collector_id = 'new-collector-id';
+                    return 'new-collector-id';
+                });
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.reject(Object.assign(new Error('Request failed with status code 500'), { status: 500 })));
+            const initState = { since: 'local-after-500', until: 'local-until' };
+            const initStub = sinon.stub(TestCollector.prototype, 'pawsInitCollectionState')
+                .callsFake(() => Promise.resolve({ state: initState, nextInvocationTimeout: 5 }));
+            const updateStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'updateCollectorConfig')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            pawsStub.restore(SQS, 'sendMessage');
+            const sendMessageStub = pawsStub.mock(SQS, 'sendMessage', function() {
+                return Promise.resolve({});
+            });
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            await collector.register(pawsMock.REGISTRATION_TEST_EVENT);
+
+            sinon.assert.calledOnce(registerStub);
+            sinon.assert.calledOnce(initStub);
+            sinon.assert.calledOnce(updateStub);
+            sinon.assert.calledWith(
+                updateStub,
+                {},
+                sinon.match({ pawsConfig: initState })
+            );
+            sinon.assert.calledOnce(sendMessageStub);
+            assert.ok(registerStub.calledBefore(initStub));
+
+            registerStub.restore();
+            initStub.restore();
+        });
+
+        it('register without flag always uses pawsInitCollectionState', async function() {
+            delete process.env.paws_use_azcollect_config;
+            const registerStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'register')
+                .callsFake(async function() {
+                    return 'new-collector-id';
+                });
+            const getConfigStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve(mockAzcollectConfig));
+            const initState = { since: 'legacy-init' };
+            const initStub = sinon.stub(TestCollector.prototype, 'pawsInitCollectionState')
+                .callsFake(() => Promise.resolve({ state: initState, nextInvocationTimeout: 9 }));
+            const storeStub = sinon.stub(TestCollector.prototype, '_storeCollectionState')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            await collector.register(pawsMock.REGISTRATION_TEST_EVENT);
+
+            sinon.assert.notCalled(getConfigStub);
+            sinon.assert.calledOnce(initStub);
+            sinon.assert.calledWith(storeStub, {}, initState, 9);
+
+            registerStub.restore();
+            initStub.restore();
+            storeStub.restore();
+        });
+
+        it('registerSync signals CFN SUCCESS after azcollect register, then initializes state', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            const registerStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'register')
+                .callsFake(async function() {
+                    this._collectorId = 'new-collector-id';
+                    process.env.collector_id = 'new-collector-id';
+                    return 'new-collector-id';
+                });
+            const initState = { since: 'after-cfn' };
+            const initStub = sinon.stub(TestCollector.prototype, 'pawsInitCollectionState')
+                .callsFake(() => Promise.resolve({ state: initState, nextInvocationTimeout: 3 }));
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve({ pawsConfig: {} }));
+            const storeStub = sinon.stub(TestCollector.prototype, '_storeCollectionState')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                logStreamName: 'test-log-stream',
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            responseStub.resetHistory();
+            await collector.registerSync(pawsMock.REGISTRATION_TEST_EVENT);
+
+            sinon.assert.calledOnce(registerStub);
+            sinon.assert.calledOnce(responseStub);
+            assert.equal(responseStub.firstCall.args[2], m_response.SUCCESS);
+            sinon.assert.calledOnce(initStub);
+            sinon.assert.calledWith(storeStub, {}, initState, 3);
+            assert.ok(registerStub.calledBefore(responseStub));
+            assert.ok(responseStub.calledBefore(initStub));
+
+            registerStub.restore();
+            initStub.restore();
+            storeStub.restore();
+        });
+
+        it('registerSync keeps CFN SUCCESS when state init fails after register', async function() {
+            process.env.paws_use_azcollect_config = 'yes';
+            const registerStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'register')
+                .callsFake(async function() {
+                    this._collectorId = 'new-collector-id';
+                    process.env.collector_id = 'new-collector-id';
+                    return 'new-collector-id';
+                });
+            sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve({ pawsConfig: {} }));
+            const initStub = sinon.stub(TestCollector.prototype, 'pawsInitCollectionState')
+                .callsFake(() => Promise.reject(new Error('init failed')));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                logStreamName: 'test-log-stream',
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            responseStub.resetHistory();
+            await collector.registerSync(pawsMock.REGISTRATION_TEST_EVENT);
+
+            sinon.assert.calledOnce(registerStub);
+            sinon.assert.calledOnce(responseStub);
+            assert.equal(responseStub.firstCall.args[2], m_response.SUCCESS);
+            sinon.assert.calledOnce(initStub);
+            assert.ok(responseStub.calledBefore(initStub));
+
+            registerStub.restore();
+            initStub.restore();
+        });
+
+        it('registerSync without flag uses legacy register+SQS init before CFN SUCCESS', async function() {
+            delete process.env.paws_use_azcollect_config;
+            const registerStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'register')
+                .callsFake(async function() {
+                    this._collectorId = 'legacy-collector-id';
+                    process.env.collector_id = 'legacy-collector-id';
+                    return 'legacy-collector-id';
+                });
+            const getConfigStub = sinon.stub(m_al_aws.AlAwsCollectorV2.prototype, 'getCollectorConfig')
+                .callsFake(() => Promise.resolve({ pawsConfig: { since: 'should-not-use' } }));
+            const initState = { since: 'legacy-sqs-init' };
+            const initStub = sinon.stub(TestCollector.prototype, 'pawsInitCollectionState')
+                .callsFake(() => Promise.resolve({ state: initState, nextInvocationTimeout: 11 }));
+            const storeStub = sinon.stub(TestCollector.prototype, '_storeCollectionState')
+                .callsFake(() => Promise.resolve({ ok: true }));
+
+            const ctx = {
+                invokedFunctionArn: pawsMock.FUNCTION_ARN,
+                logStreamName: 'test-log-stream',
+                fail: function() {},
+                succeed: function() {}
+            };
+            const creds = await TestCollector.load();
+            const collector = new TestCollector(ctx, creds);
+
+            responseStub.resetHistory();
+            await collector.registerSync(pawsMock.REGISTRATION_TEST_EVENT);
+
+            sinon.assert.calledOnce(registerStub);
+            sinon.assert.calledOnce(initStub);
+            sinon.assert.calledWith(storeStub, {}, initState, 11);
+            sinon.assert.notCalled(getConfigStub);
+            sinon.assert.calledOnce(responseStub);
+            assert.equal(responseStub.firstCall.args[2], m_response.SUCCESS);
+            // Legacy: full register (including init/store) completes before CFN response.
+            assert.ok(registerStub.calledBefore(responseStub));
+            assert.ok(initStub.calledBefore(responseStub));
+            assert.ok(storeStub.calledBefore(responseStub));
+
+            registerStub.restore();
+            initStub.restore();
+            storeStub.restore();
         });
     });
 });
