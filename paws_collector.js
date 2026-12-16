@@ -52,6 +52,12 @@ const ERROR_CODE_COMPLETED_STATE = 'COMPLETED_STATE';
 const SQS_VISIBILITY_TIMEOUT = 900;
 const DDB_TTL_DAYS = 14;
 const DEDUP_LOG_TTL_SECONDS = 86400;
+
+// When enabled ("yes"): get/store collector config (pawsConfig) via azcollect;
+// existing SQS state queue stays the poll trigger with a slim ticket (retry_count only).
+// Any other value (no, unset, empty, invalid) keeps the legacy full-SQS state path.
+const AZCOLLECT_CONFIG_FLAG = 'paws_use_azcollect_config';
+
 let maxSocket = process.env.maxSocket ? parseInt(process.env.maxSocket, 10) : 100;
 
 const agent = {
@@ -206,6 +212,12 @@ class PawsCollector extends AlAwsCollectorV2 {
         return this._pawsCollectorType;
     };
 
+    get useAzcollectConfig() {
+        return String(process.env[AZCOLLECT_CONFIG_FLAG] || '')
+            .trim()
+            .toLowerCase() === 'yes';
+    };
+
     get pawsEndpoint() {
         return this._pawsEndpoint;
     };
@@ -335,7 +347,7 @@ class PawsCollector extends AlAwsCollectorV2 {
     async sendCollectorStatus(stream, collectorStatus) {
         try {
             await super.sendCollectorStatus(stream, collectorStatus);
-            return await this.reportCollectorStatus(collectorStatus.status);
+            return await this.reportCollectorStatus(collectorStatus.status)
         } catch (error) {
             AlLogger.debug(`PAWS000302 Error sending collector status: ${this.stringifyError(error)}`);
             return null;
@@ -375,20 +387,92 @@ class PawsCollector extends AlAwsCollectorV2 {
         try {
             const customRegister = await collector.pawsGetRegisterParameters(event);
             let registerProps = Object.assign(pawsRegisterProps, customRegister);
-            await AlAwsCollectorV2.prototype.register.call(collector, event, registerProps);
+            return await AlAwsCollectorV2.prototype.register.call(collector, event, registerProps);
         } catch (error) {
             AlLogger.error(`PAWS000101 Error during registration ${collector.stringifyError(error)}`);
             throw error;
         };
     }
 
+    /**
+     * azcollect pawsConfig as initial priv state
+     */
+    _hasAzcollectPawsConfig(pawsConfig) {
+        if (!pawsConfig) {
+            return false;
+        }
+        if (Array.isArray(pawsConfig)) {
+            return pawsConfig.length > 0;
+        }
+        return typeof pawsConfig === 'object' && Object.keys(pawsConfig).length > 0;
+    }
+
+    async _resolveInitialCollectionState(event) {
+        let collector = this;
+        // Only after azcollect registration has set collector_id. Prefer existing
+        // pawsConfig on re-register; otherwise build local initial state.
+        try {
+            const config = await collector.getCollectorConfig();
+            if (collector._hasAzcollectPawsConfig(config && config.pawsConfig)) {
+                AlLogger.debug('PAWS000419 Using existing pawsConfig from azcollect as initial collection state');
+                return {
+                    state: config.pawsConfig,
+                    nextInvocationTimeout: collector.pollInterval
+                };
+            }
+        } catch (error) {
+            AlLogger.warn(`PAWS000420 getCollectorConfig during register failed, falling back to pawsInitCollectionState: ${collector.stringifyError(error)}`);
+        }
+        return await collector.pawsInitCollectionState(event);
+    }
+
+    /**
+     * Build and persist the first collection state after azcollect registration
+     * (and after CFN SUCCESS on the CloudFormation path when flag is yes).
+     */
+    async _initializeCollectionStateAfterRegister(event) {
+        let collector = this;
+        const { state, nextInvocationTimeout } = await collector._resolveInitialCollectionState(event);
+        return await collector._storeCollectionState({}, state, nextInvocationTimeout);
+    }
+
+    /**
+     * CFN path. When paws_use_azcollect_config is not yes, delegate to parent so
+     * legacy register() (init + SQS) completes before CFN Response body.
+     * When yes: azcollect register only → parent CFN SUCCESS → then init state.
+     */
+    async registerSync(event, custom) {
+        let collector = this;
+        if (!collector.useAzcollectConfig) {
+            return await AlAwsCollectorV2.prototype.registerSync.call(collector, event, custom);
+        }
+
+        // Parent registerSync calls this.register then sends CFN response.
+        // Temporarily limit register to azcollect registration only.
+        collector.register = async function(regEvent) {
+            return await collector.registerPawsCollector(regEvent);
+        };
+        try {
+            await AlAwsCollectorV2.prototype.registerSync.call(collector, event, custom);
+            try {
+                await collector._initializeCollectionStateAfterRegister(event);
+            } catch (error) {
+                AlLogger.error(`PAWS000422 Error initializing collection state after register: ${collector.stringifyError(error)}`);
+            }
+        } finally {
+            delete collector.register;
+        }
+    }
+
     async register(event, customUnused) {
         let collector = this;
-
         await collector.registerPawsCollector(event);
-        const { state, nextInvocationTimeout } = await collector.pawsInitCollectionState(event);
-        return await collector._storeCollectionState({}, state, nextInvocationTimeout);
-
+        // Legacy (flag not yes): pawsInit + full SQS state, as before.
+        if (!collector.useAzcollectConfig) {
+            const { state, nextInvocationTimeout } = await collector.pawsInitCollectionState(event);
+            return await collector._storeCollectionState({}, state, nextInvocationTimeout);
+        }
+        return await collector._initializeCollectionStateAfterRegister(event);
     };
 
     async deregister(event, customUnused) {
@@ -405,6 +489,174 @@ class PawsCollector extends AlAwsCollectorV2 {
             throw error;
         }
     };
+
+    /**
+     * Get the collector config from azcollect config endpoint.
+     * @param {Object} getConfigInput - Input object for getCollectorConfig 
+     * @returns collector config object
+     */
+    async getCollectorConfig(getConfigInput) {
+        let collector = this;
+        try {
+            return await AlAwsCollectorV2.prototype.getCollectorConfig.call(collector, getConfigInput);
+        } catch (error) {
+            AlLogger.error(`PAWS000416 Error during getCollectorConfig ${JSON.stringify(error)}`);
+            throw error;
+        }
+    }
+
+    /**
+     * Update the collector configuration in azcollect (wraps V2 updateCollectorConfig).
+     * @param {Object} updateConfigInput - optional input; collectorId is injected by V2
+     * @param {Object} updatedStateBody - full config body including pawsConfig
+     * @returns response from azcollect config endpoint
+     */
+    async updateCollectorConfig(updateConfigInput, updatedStateBody) {
+        let collector = this;
+        try {
+            return await AlAwsCollectorV2.prototype.updateCollectorConfig.call(collector, updateConfigInput, updatedStateBody);
+        }
+        catch (error) {
+            AlLogger.error(`PAWS000417 Error during updateCollectorConfig ${collector.stringifyError(error)}`);
+            throw error;
+        }
+    }
+
+    /**
+     * load priv collector state from azcollect pawsConfig and retry
+     * metadata from the slim SQS state message (no since/until in SQS body).
+     * @param {Object} stateSqsMsg SQS record used as poll trigger
+     * @returns {{priv_collector_state: Object, retry_count: number}}
+     */
+    async _getStateFromAzcollect(stateSqsMsg) {
+        const config = await this.getCollectorConfig();
+        const pawsConfig = config && config.pawsConfig ? config.pawsConfig : {};
+        const sqsBody = JSON.parse(stateSqsMsg.body);
+        let privCollectorState = pawsConfig;
+
+        // Multi-stream collectors store an array in pawsConfig; message may carry stream/index for routing only.
+        if (Array.isArray(pawsConfig)) {
+            if (sqsBody.stream) {
+                privCollectorState = pawsConfig.find(s => s && s.stream === sqsBody.stream) || {};
+            } else if (typeof sqsBody.state_index === 'number') {
+                privCollectorState = pawsConfig[sqsBody.state_index] || {};
+            } else {
+                privCollectorState = pawsConfig[0] || {};
+            }
+        }
+
+        return {
+            priv_collector_state: privCollectorState,
+            retry_count: sqsBody.retry_count || 0
+        };
+    }
+
+    /**
+     *merge next priv state into azcollect pawsConfig.
+     * Arrays replace pawsConfig; single stream object updates matching stream entry when pawsConfig is an array.
+     */
+    _mergePrivStateIntoPawsConfig(existingPawsConfig, privCollectorState) {
+        if (Array.isArray(privCollectorState)) {
+            return privCollectorState;
+        }
+        if (Array.isArray(existingPawsConfig) && privCollectorState && privCollectorState.stream) {
+            let replaced = false;
+            const merged = existingPawsConfig.map(entry => {
+                if (entry && entry.stream === privCollectorState.stream) {
+                    replaced = true;
+                    return privCollectorState;
+                }
+                return entry;
+            });
+            return replaced ? merged : existingPawsConfig.concat([privCollectorState]);
+        }
+        return privCollectorState;
+    }
+
+    /**
+     *  SQS state messages — retry metadata .
+     */
+    async _enqueueAzcollectStateMessages(stateMessages, invocationTimeout) {
+        const delay = this._normalizeDelaySeconds(
+            invocationTimeout ? invocationTimeout : this.pollInterval
+        );
+        const queueUrl = process.env.paws_state_queue_url;
+
+        if (stateMessages.length === 1) {
+            await SQS_CLIENT.sendMessage({
+                QueueUrl: queueUrl,
+                DelaySeconds: delay,
+                MessageBody: JSON.stringify(stateMessages[0])
+            });
+            return;
+        }
+
+        const SQS_BATCH_LIMIT = 10;
+        const entries = stateMessages.map((stateMessage, index) => ({
+            Id: index.toString(),
+            MessageBody: JSON.stringify(stateMessage),
+            DelaySeconds: delay
+        }));
+        const promises = [];
+        for (let i = 0; i < entries.length; i += SQS_BATCH_LIMIT) {
+            promises.push(SQS_CLIENT.sendMessageBatch({
+                Entries: entries.slice(i, i + SQS_BATCH_LIMIT),
+                QueueUrl: queueUrl
+            }));
+        }
+        await Promise.all(promises);
+    }
+
+    _buildAzcollectStateMessages(pawsState, privCollectorState) {
+        const retryCount = pawsState && pawsState.retry_count ? pawsState.retry_count : 0;
+        if (Array.isArray(privCollectorState)) {
+            return privCollectorState.map((state, index) => {
+                const stateMessage = { retry_count: retryCount, state_index: index };
+                if (state && state.stream) {
+                    stateMessage.stream = state.stream;
+                }
+                return stateMessage;
+            });
+        }
+        const stateMessage = { retry_count: retryCount };
+        if (privCollectorState && privCollectorState.stream) {
+            stateMessage.stream = privCollectorState.stream;
+        }
+        return [stateMessage];
+    }
+
+    /**
+     * write collector priv state to azcollect, then enqueue slim SQS state message(s)
+     * on the existing state queue (retry metadata only — since/until stay in pawsConfig).
+     * GET is best-effort: right after register azcollect may not have config yet (or may
+     * 500); still PUT pawsConfig so registration / poll can proceed.
+     */
+    async _storeStateInAzcollect(pawsState, privCollectorState, invocationTimeout) {
+        let collector = this;
+        let config = {};
+        try {
+            config = await this.getCollectorConfig() || {};
+        } catch (error) {
+            AlLogger.warn(`PAWS000421 getCollectorConfig during store failed, writing pawsConfig without merge: ${collector.stringifyError(error)}`);
+            config = {};
+        }
+        const existingPawsConfig = config.pawsConfig;
+        AlLogger.debug(`PAWS000418 getConfig azcollect since: ${existingPawsConfig && !Array.isArray(existingPawsConfig) ? existingPawsConfig.since : undefined} until: ${existingPawsConfig && !Array.isArray(existingPawsConfig) ? existingPawsConfig.until : undefined}`);
+
+        const pawsConfig = collector._mergePrivStateIntoPawsConfig(existingPawsConfig, privCollectorState);
+        const updatedConfig = Object.assign({}, config, { pawsConfig });
+        try {
+            const responseUpdateConfig = await collector.updateCollectorConfig({}, updatedConfig);
+            AlLogger.debug(`PAWS000430 responseUpdateConfig: ${JSON.stringify(responseUpdateConfig)}`);
+
+            const stateMessages = collector._buildAzcollectStateMessages(pawsState, privCollectorState);
+            await collector._enqueueAzcollectStateMessages(stateMessages, invocationTimeout);
+            return responseUpdateConfig;
+        } catch (error) {
+            AlLogger.error(`PAWS000431 Error during responseUpdateConfig ${collector.stringifyError(error)}`);
+            throw error;
+        }
+    }
 
     async handleEvent(event) {
         let collector = this;
@@ -501,13 +753,17 @@ class PawsCollector extends AlAwsCollectorV2 {
     async handlePollRequest(stateSqsMsg) {
         let collector = this;
         let retryPrivCollectorState;
+        let pawsState;
         // True once the success-path has enqueued the next-state SQS message.
         // Guards the catch-path so we never enqueue a retry copy on top of the
         // already-enqueued next-state message (root cause of SQS duplication).
         let nextStateEnqueued = false;
 
         try {
-            let pawsState = JSON.parse(stateSqsMsg.body);
+            // priv state from azcollect, retry ticket from SQS. legacy full SQS body.
+            pawsState = collector.useAzcollectConfig ?
+                await collector._getStateFromAzcollect(stateSqsMsg) :
+                JSON.parse(stateSqsMsg.body);
             retryPrivCollectorState = pawsState.priv_collector_state;
 
             if (!collector.registered) {
@@ -551,16 +807,19 @@ class PawsCollector extends AlAwsCollectorV2 {
                 if (handleError && handleError.errorCode === ERROR_CODE_DUPLICATE_STATE) {
                     // We need to fail invocation for duplicate state handling
                     // because we don't want delete SQS message which is being handled by another invocation
-                    await collector.done(handleError, JSON.parse(stateSqsMsg.body), false);
+                    await collector.done(handleError, pawsState, false);
                     return;
                 }
                 if (handleError && handleError.errorCode === ERROR_CODE_COMPLETED_STATE) {
                     // For already completed states we need to just remove the state message from SQS
-                    await collector.done(null, JSON.parse(stateSqsMsg.body), false);
+                    await collector.done(null, pawsState, false);
                     return;
                 }
-
-                const pawsState = JSON.parse(stateSqsMsg.body);
+                if(!pawsState) {
+                    pawsState = collector.useAzcollectConfig ?
+                        await collector._getStateFromAzcollect(stateSqsMsg) :
+                        JSON.parse(stateSqsMsg.body);
+                }
 
                 // Only flip the DDB record to FAILED if the next-state msg was NOT enqueued.
                 // If it was, the work is effectively complete and overwriting to FAILED
@@ -873,6 +1132,11 @@ class PawsCollector extends AlAwsCollectorV2 {
     };
 
     async _storeCollectionState(pawsState, privCollectorState, invocationTimeout) {
+        
+        if(this.useAzcollectConfig) {
+            return await this._storeStateInAzcollect(pawsState, privCollectorState, invocationTimeout);
+        }
+
         if (Array.isArray(privCollectorState)) {
             return await this._storeCollectionStateArray(pawsState, privCollectorState, invocationTimeout);
         } else {
